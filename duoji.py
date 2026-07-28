@@ -2,7 +2,7 @@
 # 德晟串口智能舵机调试工具
 # 协议版本: v4.01 (FZ协议)
 # 支持接口: TTL / RS-485
-# 功能: 串口舵机控制、参数读写、状态监控
+# 功能: 串口舵机控制、参数读写、状态监控、十六进制数据监视
 # ============================================================================
 
 import serial  # 串口通信库
@@ -97,18 +97,34 @@ class DSEServoProtocol:
     
     # ==================== 初始化方法 ====================
     
-    def __init__(self, port: str, baudrate: int = 115200):
+    def __init__(self, port: str, baudrate: int = 115200, log_callback=None):
         """
         初始化舵机协议对象
         
         参数:
             port: 串口端口名称 (如 'COM3' 或 '/dev/ttyUSB0')
             baudrate: 波特率，默认115200 (与舵机默认波特率一致)
+            log_callback: 日志回调函数，用于显示十六进制数据
         """
         self.port = port
         self.baudrate = baudrate
         self.ser = None  # 串口对象，连接后创建
         self._lock = threading.Lock()  # 线程锁，保证串口操作原子性
+        self.log_callback = log_callback  # 日志回调函数
+    
+    def _log_hex(self, direction: str, data: bytes, description: str = ""):
+        """
+        以十六进制格式输出数据到日志
+        
+        参数:
+            direction: 方向标识 ("发送" 或 "接收")
+            data: 要显示的数据
+            description: 附加描述信息
+        """
+        if self.log_callback:
+            # 将数据转换为十六进制字符串，每字节用空格分隔
+            hex_str = ' '.join([f'{b:02X}' for b in data])
+            self.log_callback(f"[{direction}] {description} [{len(data)}字节] {hex_str}")
     
     # ==================== 串口操作基础方法 ====================
     
@@ -148,6 +164,19 @@ class DSEServoProtocol:
         return self.ser is not None and self.ser.is_open
     
     # ==================== 数据处理工具方法 ====================
+    
+    @staticmethod
+    def bytes_to_hex(data: bytes) -> str:
+        """
+        将字节数据转换为十六进制字符串（用于显示）
+        
+        参数:
+            data: 字节数据
+        
+        返回:
+            十六进制字符串，如 "FF FF 01 02 01 FB"
+        """
+        return ' '.join([f'{b:02X}' for b in data])
     
     @staticmethod
     def int16_to_bytes(value: int) -> bytes:
@@ -274,7 +303,8 @@ class DSEServoProtocol:
     
     # ==================== 发送与接收核心方法 ====================
     
-    def send_and_receive(self, packet: bytes, timeout: float = 1.0):
+    def send_and_receive(self, packet: bytes, timeout: float = 1.0, 
+                         cmd_name: str = "", show_hex: bool = True):
         """
         发送数据包并接收舵机应答
         
@@ -287,6 +317,8 @@ class DSEServoProtocol:
         参数:
             packet: 要发送的数据包
             timeout: 接收超时时间 (秒)
+            cmd_name: 指令名称 (用于日志显示)
+            show_hex: 是否显示十六进制数据
         
         返回:
             接收到的完整数据包 (bytes) 或 None (超时)
@@ -302,10 +334,15 @@ class DSEServoProtocol:
             self.ser.reset_input_buffer()
             self.ser.reset_output_buffer()
             
-            # 发送数据
+            # ---- 发送数据 ----
             self.ser.write(packet)
             
-            # 等待接收应答
+            # 显示发送的十六进制数据
+            if show_hex and self.log_callback:
+                hex_str = ' '.join([f'{b:02X}' for b in packet])
+                self.log_callback(f"[发送] {cmd_name} [{len(packet)}字节] {hex_str}")
+            
+            # ---- 等待接收应答 ----
             start_time = time.time()
             response = b''
             
@@ -326,11 +363,22 @@ class DSEServoProtocol:
                                 # 计算完整包长度: 字头2 + ID1 + 长度1 + 状态1 + 参数N + 校验1
                                 total_len = idx + 5 + data_len + 1
                                 if len(response) >= total_len:
-                                    return response[idx:total_len]
+                                    response_packet = response[idx:total_len]
+                                    
+                                    # 显示接收的十六进制数据
+                                    if show_hex and self.log_callback:
+                                        hex_str = ' '.join([f'{b:02X}' for b in response_packet])
+                                        self.log_callback(f"[接收] 应答 [{len(response_packet)}字节] {hex_str}")
+                                    
+                                    return response_packet
                         except ValueError:
                             # 未找到字头，继续等待
                             pass
                 time.sleep(0.001)  # 避免CPU占用过高
+            
+            # 超时
+            if show_hex and self.log_callback:
+                self.log_callback(f"[超时] {cmd_name} 无应答")
             
             return None  # 超时
     
@@ -360,7 +408,7 @@ class DSEServoProtocol:
         
         # 构建PING指令包 (无参数)
         packet = self.build_packet(servo_id, self.CMD_PING)
-        response = self.send_and_receive(packet)
+        response = self.send_and_receive(packet, cmd_name=f"PING ID={servo_id}")
         
         if response is None:
             raise TimeoutError("PING超时")
@@ -395,7 +443,8 @@ class DSEServoProtocol:
         # 构建读指令参数: [地址] + [长度]
         params = bytes([address, length])
         packet = self.build_packet(servo_id, self.CMD_READ, params)
-        response = self.send_and_receive(packet)
+        cmd_name = f"读取 0x{address:02X} ({length}字节)"
+        response = self.send_and_receive(packet, cmd_name=cmd_name)
         
         if response is None:
             raise TimeoutError(f"读取地址0x{address:02X}超时")
@@ -425,16 +474,21 @@ class DSEServoProtocol:
         # 构建写指令参数: [地址] + [数据]
         params = bytes([address]) + data
         packet = self.build_packet(servo_id, self.CMD_WRITE, params)
-        response = self.send_and_receive(packet)
+        data_hex = ' '.join([f'{b:02X}' for b in data])
+        cmd_name = f"写入 0x{address:02X} = {data_hex}"
+        response = self.send_and_receive(packet, cmd_name=cmd_name)
+        
+        # 广播ID无应答，直接返回
+        if servo_id == 254:
+            return
         
         if response is None:
             raise TimeoutError(f"写入地址0x{address:02X}超时")
         
-        # 解析应答 (广播ID无应答)
-        if servo_id != 254:
-            _, _, status, _, _ = self.parse_response(response)
-            if status != 0:
-                raise Exception(f"写入失败，舵机状态: 0x{status:02X}")
+        # 解析应答
+        _, _, status, _, _ = self.parse_response(response)
+        if status != 0:
+            raise Exception(f"写入失败，舵机状态: 0x{status:02X}")
     
     def reg_write(self, servo_id: int, target_pos: int, move_time: int = 0):
         """
@@ -471,7 +525,8 @@ class DSEServoProtocol:
         # 构建参数: [地址0x2A] + [目标位置2字节] + [运行时间2字节]
         params = bytes([self.ADDR_TARGET_POS]) + self.int16_to_bytes(target_pos) + self.int16_to_bytes(move_time)
         packet = self.build_packet(servo_id, self.CMD_REG_WRITE, params)
-        response = self.send_and_receive(packet)
+        cmd_name = f"异步写 ID={servo_id} 位置={target_pos} 时间={move_time}ms"
+        response = self.send_and_receive(packet, cmd_name=cmd_name)
         
         if response is None:
             raise TimeoutError("异步写超时")
@@ -497,7 +552,7 @@ class DSEServoProtocol:
             TimeoutError: 无应答 (广播指令正常无应答)
         """
         packet = self.build_packet(254, self.CMD_ACTION)
-        self.send_and_receive(packet)  # 广播指令，无应答
+        self.send_and_receive(packet, cmd_name="ACTION (广播)", show_hex=True)
     
     def sync_write(self, targets: List[Tuple[int, int, int]]):
         """
@@ -532,15 +587,18 @@ class DSEServoProtocol:
         params = bytes([self.ADDR_TARGET_POS, 0x04])
         
         # 添加每个舵机的数据
+        target_desc = []
         for servo_id, pos, move_time in targets:
             if not 0 <= pos <= 4095:
                 raise ValueError(f"舵机{servo_id}目标位置必须在0-4095之间")
             params += bytes([servo_id])          # 舵机ID
             params += self.int16_to_bytes(pos)   # 目标位置 (2字节)
             params += self.int16_to_bytes(move_time)  # 运行时间 (2字节)
+            target_desc.append(f"{servo_id}:{pos}:{move_time}")
         
         packet = self.build_packet(254, self.CMD_SYNC_WRITE, params)
-        self.send_and_receive(packet)  # 广播指令，无应答
+        cmd_name = f"同步写 [{', '.join(target_desc)}]"
+        self.send_and_receive(packet, cmd_name=cmd_name, show_hex=True)
     
     def reset(self, servo_id: int):
         """
@@ -556,16 +614,19 @@ class DSEServoProtocol:
             Exception: 恢复失败
         """
         packet = self.build_packet(servo_id, self.CMD_RESET)
-        response = self.send_and_receive(packet)
+        cmd_name = f"恢复出厂 ID={servo_id}"
+        response = self.send_and_receive(packet, cmd_name=cmd_name)
+        
+        # 广播ID无应答
+        if servo_id == 254:
+            return
         
         if response is None:
             raise TimeoutError("恢复出厂设置超时")
         
-        # 广播ID无应答
-        if servo_id != 254:
-            _, _, status, _, _ = self.parse_response(response)
-            if status != 0:
-                raise Exception(f"恢复出厂设置失败，舵机状态: 0x{status:02X}")
+        _, _, status, _, _ = self.parse_response(response)
+        if status != 0:
+            raise Exception(f"恢复出厂设置失败，舵机状态: 0x{status:02X}")
     
     # ==================== 常用功能便捷方法 ====================
     # 以下方法简化了常用操作，隐藏了地址和字节序的细节
@@ -711,7 +772,7 @@ class ServoApp:
         - 状态读取 (位置, 电压, 温度, 电流)
         - 参数设置 (ID, 扭矩)
         - 同步控制 (同步写)
-        - 实时日志显示
+        - 实时日志显示 (含十六进制数据)
     """
     
     def __init__(self, root):
@@ -722,12 +783,15 @@ class ServoApp:
             root: tkinter根窗口对象
         """
         self.root = root
-        self.root.title("德晟智能舵机调试工具 v4.01 (修正版)")
-        self.root.geometry("1000x700")
+        self.root.title("德晟智能舵机调试工具 v4.01 (十六进制监视版)")
+        self.root.geometry("1100x750")
         
         # 状态变量
         self.servo = None          # 协议对象 (连接后创建)
         self.protocol = None       # 协议对象引用
+        
+        # 十六进制显示开关
+        self.show_hex_var = tk.BooleanVar(value=True)
         
         # 创建界面组件
         self._create_widgets()
@@ -744,7 +808,7 @@ class ServoApp:
             - 控制区 (ID/位置/时间/按钮)
             - 操作区 (PING/读取/设置)
             - 状态显示区
-            - 日志显示区
+            - 日志显示区 (含十六进制数据)
         """
         # 主框架 - 使用填充布局
         main_frame = ttk.Frame(self.root, padding="10")
@@ -777,6 +841,10 @@ class ServoApp:
         self.connect_btn = ttk.Button(row1, text="连接", command=self._toggle_connect)
         self.connect_btn.pack(side=tk.LEFT, padx=10)
         ttk.Button(row1, text="刷新端口", command=self._update_com_ports).pack(side=tk.LEFT, padx=5)
+        
+        # 十六进制显示开关
+        ttk.Checkbutton(row1, text="显示十六进制", 
+                       variable=self.show_hex_var).pack(side=tk.LEFT, padx=20)
         
         # ==================== 控制区域 ====================
         # 第二行: 舵机ID、目标位置、运行时间
@@ -840,11 +908,19 @@ class ServoApp:
         self.status_label.pack(side=tk.RIGHT, padx=10)
         
         # ==================== 日志显示区域 ====================
-        log_frame = ttk.LabelFrame(main_frame, text="日志", padding="5")
+        log_frame = ttk.LabelFrame(main_frame, text="日志 (含十六进制数据)", padding="5")
         log_frame.pack(fill=tk.BOTH, expand=True, pady=5)
         
-        self.log_text = scrolledtext.ScrolledText(log_frame, height=15, font=("Courier New", 9))
+        # 创建文本控件，使用等宽字体显示十六进制
+        self.log_text = scrolledtext.ScrolledText(log_frame, height=18, font=("Consolas", 9))
         self.log_text.pack(fill=tk.BOTH, expand=True)
+        
+        # 配置文本标签样式 (用于高亮显示)
+        self.log_text.tag_config("send", foreground="blue")
+        self.log_text.tag_config("receive", foreground="green")
+        self.log_text.tag_config("error", foreground="red")
+        self.log_text.tag_config("info", foreground="black")
+        self.log_text.tag_config("hex", foreground="purple")
         
         log_btn_frame = ttk.Frame(log_frame)
         log_btn_frame.pack(fill=tk.X, pady=2)
@@ -879,17 +955,17 @@ class ServoApp:
                 port = self.port_var.get()
                 baud = int(self.baud_var.get())
                 
-                # 创建协议对象并打开串口
-                self.protocol = DSEServoProtocol(port, baud)
+                # 创建协议对象并打开串口，传入日志回调
+                self.protocol = DSEServoProtocol(port, baud, log_callback=self._log)
                 self.protocol.open()
                 self.servo = self.protocol
                 
                 # 更新UI状态
                 self.connect_btn.config(text="断开")
                 self.status_label.config(text="● 已连接", foreground="green")
-                self._log(f"已连接到 {port} @ {baud}bps")
+                self._log(f"已连接到 {port} @ {baud}bps", "info")
             except Exception as e:
-                self._log(f"连接失败: {e}")
+                self._log(f"连接失败: {e}", "error")
                 messagebox.showerror("错误", f"连接失败: {e}")
         else:
             # ---- 断开 ----
@@ -901,17 +977,33 @@ class ServoApp:
             self.servo = None
             self.connect_btn.config(text="连接")
             self.status_label.config(text="● 未连接", foreground="red")
-            self._log("已断开连接")
+            self._log("已断开连接", "info")
     
-    def _log(self, message: str):
+    def _log(self, message: str, tag: str = "info"):
         """
         添加日志信息到日志窗口
         
         参数:
             message: 要显示的日志信息
+            tag: 标签类型 (send/receive/error/info/hex)
         """
         timestamp = time.strftime("%H:%M:%S")
-        self.log_text.insert(tk.END, f"[{timestamp}] {message}\n")
+        
+        # 检测消息类型，自动设置标签
+        if tag == "info":
+            # 自动识别消息类型
+            if "[发送]" in message:
+                tag = "send"
+            elif "[接收]" in message:
+                tag = "receive"
+            elif "[超时]" in message or "失败" in message or "错误" in message:
+                tag = "error"
+            elif "校验" in message:
+                tag = "hex"
+        
+        # 插入带标签的文本
+        self.log_text.insert(tk.END, f"[{timestamp}] ", "info")
+        self.log_text.insert(tk.END, f"{message}\n", tag)
         self.log_text.see(tk.END)  # 自动滚动到底部
     
     def _get_servo_id(self) -> int:
@@ -934,7 +1026,7 @@ class ServoApp:
     def _check_connected(self) -> bool:
         """检查是否已连接到舵机"""
         if self.servo is None:
-            self._log("请先连接舵机")
+            self._log("请先连接舵机", "error")
             return False
         return True
     
@@ -948,10 +1040,10 @@ class ServoApp:
         try:
             servo_id = self._get_servo_id()
             _, _, status, _, _ = self.protocol.ping(servo_id)
-            self._log(f"PING舵机{servo_id}成功，状态: 0x{status:02X}")
+            self._log(f"PING舵机{servo_id}成功，状态: 0x{status:02X}", "info")
             self._update_status(status)
         except Exception as e:
-            self._log(f"PING失败: {e}")
+            self._log(f"PING失败: {e}", "error")
     
     def _cmd_move(self):
         """转动舵机 - 设置目标位置和运行时间"""
@@ -962,9 +1054,9 @@ class ServoApp:
             pos = self._get_target_pos()
             move_time = int(self.move_time_var.get() or "0")
             self.protocol.set_target_position(servo_id, pos, move_time)
-            self._log(f"舵机{servo_id}转动到位置{pos}, 时间{move_time}ms")
+            self._log(f"舵机{servo_id}转动到位置{pos}, 时间{move_time}ms", "info")
         except Exception as e:
-            self._log(f"转动失败: {e}")
+            self._log(f"转动失败: {e}", "error")
     
     def _cmd_stop(self):
         """停止舵机 - 将当前位置设为目标位置"""
@@ -976,9 +1068,9 @@ class ServoApp:
             pos = self.protocol.get_present_position(servo_id)
             # 设置目标位置为当前位置 (立即停止)
             self.protocol.set_target_position(servo_id, pos, 0)
-            self._log(f"舵机{servo_id}已停止")
+            self._log(f"舵机{servo_id}已停止", "info")
         except Exception as e:
-            self._log(f"停止失败: {e}")
+            self._log(f"停止失败: {e}", "error")
     
     def _cmd_read_pos(self):
         """读取当前位置"""
@@ -987,9 +1079,9 @@ class ServoApp:
         try:
             servo_id = self._get_servo_id()
             pos = self.protocol.get_present_position(servo_id)
-            self._log(f"舵机{servo_id}当前位置: {pos}")
+            self._log(f"舵机{servo_id}当前位置: {pos}", "info")
         except Exception as e:
-            self._log(f"读取位置失败: {e}")
+            self._log(f"读取位置失败: {e}", "error")
     
     def _cmd_read_voltage(self):
         """读取当前电压"""
@@ -998,9 +1090,9 @@ class ServoApp:
         try:
             servo_id = self._get_servo_id()
             v = self.protocol.get_voltage(servo_id)
-            self._log(f"舵机{servo_id}当前电压: {v}V")
+            self._log(f"舵机{servo_id}当前电压: {v}V", "info")
         except Exception as e:
-            self._log(f"读取电压失败: {e}")
+            self._log(f"读取电压失败: {e}", "error")
     
     def _cmd_read_temp(self):
         """读取当前温度"""
@@ -1009,9 +1101,9 @@ class ServoApp:
         try:
             servo_id = self._get_servo_id()
             t = self.protocol.get_temperature(servo_id)
-            self._log(f"舵机{servo_id}当前温度: {t}°C")
+            self._log(f"舵机{servo_id}当前温度: {t}°C", "info")
         except Exception as e:
-            self._log(f"读取温度失败: {e}")
+            self._log(f"读取温度失败: {e}", "error")
     
     def _cmd_read_current(self):
         """读取当前电流"""
@@ -1020,9 +1112,9 @@ class ServoApp:
         try:
             servo_id = self._get_servo_id()
             c = self.protocol.get_current(servo_id)
-            self._log(f"舵机{servo_id}当前电流: {c}mA")
+            self._log(f"舵机{servo_id}当前电流: {c}mA", "info")
         except Exception as e:
-            self._log(f"读取电流失败: {e}")
+            self._log(f"读取电流失败: {e}", "error")
     
     def _cmd_read_id(self):
         """读取舵机ID"""
@@ -1031,11 +1123,11 @@ class ServoApp:
         try:
             servo_id = self._get_servo_id()
             actual_id = self.protocol.get_id(servo_id)
-            self._log(f"舵机{servo_id}实际ID: {actual_id}")
+            self._log(f"舵机{servo_id}实际ID: {actual_id}", "info")
             # 自动更新输入框
             self.servo_id_var.set(str(actual_id))
         except Exception as e:
-            self._log(f"读取ID失败: {e}")
+            self._log(f"读取ID失败: {e}", "error")
     
     def _cmd_set_id(self):
         """设置舵机ID"""
@@ -1047,11 +1139,11 @@ class ServoApp:
             if not 1 <= new_id <= 250:
                 raise ValueError("新ID必须在1-250之间")
             self.protocol.set_id(servo_id, new_id)
-            self._log(f"舵机{servo_id}ID已设置为{new_id}")
+            self._log(f"舵机{servo_id}ID已设置为{new_id}", "info")
             # 自动更新输入框
             self.servo_id_var.set(str(new_id))
         except Exception as e:
-            self._log(f"设置ID失败: {e}")
+            self._log(f"设置ID失败: {e}", "error")
     
     def _cmd_torque(self, enable: bool):
         """控制扭矩开关"""
@@ -1060,9 +1152,9 @@ class ServoApp:
         try:
             servo_id = self._get_servo_id()
             self.protocol.set_torque(servo_id, enable)
-            self._log(f"舵机{servo_id}扭矩{'开启' if enable else '关闭'}")
+            self._log(f"舵机{servo_id}扭矩{'开启' if enable else '关闭'}", "info")
         except Exception as e:
-            self._log(f"扭矩控制失败: {e}")
+            self._log(f"扭矩控制失败: {e}", "error")
     
     def _cmd_reset(self):
         """恢复出厂设置"""
@@ -1071,9 +1163,9 @@ class ServoApp:
         try:
             servo_id = self._get_servo_id()
             self.protocol.reset(servo_id)
-            self._log(f"舵机{servo_id}已恢复出厂设置")
+            self._log(f"舵机{servo_id}已恢复出厂设置", "info")
         except Exception as e:
-            self._log(f"恢复出厂设置失败: {e}")
+            self._log(f"恢复出厂设置失败: {e}", "error")
     
     def _cmd_sync(self):
         """同步写 - 同时控制多个舵机"""
@@ -1098,9 +1190,9 @@ class ServoApp:
                 targets.append((servo_id, pos, move_time))
             
             self.protocol.sync_write(targets)
-            self._log(f"同步转动: {len(targets)}个舵机")
+            self._log(f"同步转动: {len(targets)}个舵机", "info")
         except Exception as e:
-            self._log(f"同步转动失败: {e}")
+            self._log(f"同步转动失败: {e}", "error")
     
     def _update_status(self, status: int):
         """
